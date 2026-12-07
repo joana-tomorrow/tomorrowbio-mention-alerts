@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Watch X for new mentions of Tomorrow Bio and email each one.
+"""Watch X for new posts on our topics and email them.
+
+Topics ("watches"):
+  brand  - mentions of Tomorrow Bio in any spelling
+  cryo   - cryonics / cryopreservation talk, minus fertility (eggs, IVF...) posts
 
 Uses only the Python standard library. Configuration comes from environment
 variables (set them as GitHub Actions secrets/variables):
@@ -12,7 +16,8 @@ variables (set them as GitHub Actions secrets/variables):
   ALERT_TO         comma-separated recipient addresses            (required)
   ALERT_FROM       sender address; defaults to SMTP_USER
   X_HANDLE         company handle without @; default "tomorrowbio"
-  X_QUERY          full custom search query (overrides the default)
+  X_QUERY          full custom search query for "brand" (overrides the default)
+  CRYO_QUERY       full custom search query for "cryo" (overrides the default)
   STATE_FILE       where the last-seen post id is kept; default state.json
   DRY_RUN          "1" = print alerts instead of emailing
 """
@@ -47,6 +52,31 @@ def build_query(handle: str) -> str:
     ]
     # Skip the company's own posts and plain retweets (the original is caught).
     return f"({' OR '.join(terms)}) -from:{handle} -is:retweet"
+
+
+# Words that, next to "cryopreservation", almost always mean fertility/medical
+# posts rather than cryonics. Add more here if unwanted posts slip through.
+CRYO_BLOCKED_WORDS = [
+    "egg", "eggs", "oocyte", "oocytes", "ovary", "ovaries", "ovarian",
+    "embryo", "embryos", "ivf", "fertility", "infertility", "sperm", "semen",
+    '"cord blood"', "pregnancy", "pregnant",
+]
+
+
+def build_cryo_query(handle: str) -> str:
+    always = ["cryonics", "cryonicist", "cryonicists", "biostasis", "cryostasis"]
+    filtered = ["cryopreservation", "cryopreserved", "cryopreserve", '"cryo preservation"']
+    blocked = " ".join(f"-{w}" for w in CRYO_BLOCKED_WORDS)
+    return (
+        f"({' OR '.join(always)} OR (({' OR '.join(filtered)}) {blocked}))"
+        f" -from:{handle} -is:retweet"
+    )
+
+
+def id_for_now() -> str:
+    """A post id matching the current time (X ids embed a timestamp)."""
+    import time
+    return str((int(time.time() * 1000) - 1288834974657) << 22)
 
 
 def load_state(path: Path) -> dict:
@@ -115,14 +145,14 @@ def post_url(post: dict, users: dict) -> str:
     return f"https://x.com/{user.get('username', 'i')}/status/{post['id']}"
 
 
-def format_email(posts: list, users: dict) -> EmailMessage:
+def format_email(posts: list, users: dict, topic: str) -> EmailMessage:
     n = len(posts)
     msg = EmailMessage()
     if n == 1:
         u = users.get(posts[0].get("author_id"), {})
-        msg["Subject"] = f"New X mention of Tomorrow Bio by @{u.get('username', '?')}"
+        msg["Subject"] = f"[X alert] {topic}: new post by @{u.get('username', '?')}"
     else:
-        msg["Subject"] = f"{n} new X mentions of Tomorrow Bio"
+        msg["Subject"] = f"[X alert] {topic}: {n} new posts"
 
     text_parts, html_parts = [], []
     for p in posts:
@@ -164,38 +194,55 @@ def send_email(msg: EmailMessage) -> None:
             s.send_message(msg)
 
 
-def main() -> None:
-    token = os.environ.get("X_BEARER_TOKEN") or sys.exit("X_BEARER_TOKEN is not set")
-    handle = (os.environ.get("X_HANDLE") or "tomorrowbio").lstrip("@")
-    query = os.environ.get("X_QUERY") or build_query(handle)
-    state_path = Path(os.environ.get("STATE_FILE") or "state.json")
-    dry_run = os.environ.get("DRY_RUN") == "1"
-
-    state = load_state(state_path)
-    since_id = state.get("since_id")
+def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run):
+    """Check one topic. Returns ids of posts alerted on."""
+    since_id = state.get(state_key)
+    if since_id == "0":  # older baseline format
+        since_id = id_for_now()
     posts, users, newest_id = fetch_new_posts(query, since_id, token)
 
     if not since_id:
-        # Baseline run: remember where we are, don't email old posts.
-        state["since_id"] = newest_id or "0"
-        save_state(state_path, state)
-        print(f"Baseline set (since_id={state['since_id']}). Alerts start from the next run.")
-        return
+        state[state_key] = newest_id or id_for_now()
+        print(f"[{name}] Baseline set. Alerts start from the next run.")
+        return set()
 
-    if not posts:
-        print("No new mentions.")
-        return
-
-    msg = format_email(posts, users)
-    if dry_run:
-        print(msg)
+    new = [p for p in posts if p["id"] not in skip_ids]
+    if new:
+        msg = format_email(new, users, topic)
+        if dry_run:
+            print(msg)
+        else:
+            send_email(msg)
+        print(f"[{name}] Alerted on {len(new)} new post(s).")
     else:
-        send_email(msg)
-    print(f"Alerted on {len(posts)} new mention(s).")
+        print(f"[{name}] Nothing new.")
 
     # Only advance after the email went out, so failures are retried.
-    state["since_id"] = newest_id or posts[-1]["id"]
-    save_state(state_path, state)
+    if posts:
+        state[state_key] = newest_id or posts[-1]["id"]
+    return {p["id"] for p in posts}
+
+
+def main() -> None:
+    token = os.environ.get("X_BEARER_TOKEN") or sys.exit("X_BEARER_TOKEN is not set")
+    handle = (os.environ.get("X_HANDLE") or "tomorrowbio").lstrip("@")
+    state_path = Path(os.environ.get("STATE_FILE") or "state.json")
+    dry_run = os.environ.get("DRY_RUN") == "1"
+
+    watches = [
+        # (name, email topic, query, state key)
+        ("brand", "Tomorrow Bio mention",
+         os.environ.get("X_QUERY") or build_query(handle), "since_id"),
+        ("cryo", "Cryonics / cryopreservation",
+         os.environ.get("CRYO_QUERY") or build_cryo_query(handle), "cryo_since_id"),
+    ]
+
+    state = load_state(state_path)
+    seen: set = set()
+    for name, topic, query, key in watches:
+        # A post that mentions Tomorrow Bio AND cryonics is only emailed once.
+        seen |= run_watch(name, topic, query, key, state, token, seen, dry_run)
+        save_state(state_path, state)
 
 
 if __name__ == "__main__":
