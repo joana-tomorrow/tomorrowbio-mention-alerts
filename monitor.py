@@ -145,7 +145,7 @@ def format_email(posts: list, users: dict) -> EmailMessage:
 
 def send_email(msg: EmailMessage) -> None:
     host = os.environ["SMTP_HOST"]
-    port = int(os.environ.get("SMTP_PORT", "465"))
+    port = int(os.environ.get("SMTP_PORT") or "465")
     user = os.environ["SMTP_USER"]
     password = os.environ["SMTP_PASSWORD"]
     recipients = [a.strip() for a in os.environ["ALERT_TO"].split(",") if a.strip()]
@@ -166,9 +166,9 @@ def send_email(msg: EmailMessage) -> None:
 
 def main() -> None:
     token = os.environ.get("X_BEARER_TOKEN") or sys.exit("X_BEARER_TOKEN is not set")
-    handle = os.environ.get("X_HANDLE", "tomorrowbio").lstrip("@")
+    handle = (os.environ.get("X_HANDLE") or "tomorrowbio").lstrip("@")
     query = os.environ.get("X_QUERY") or build_query(handle)
-    state_path = Path(os.environ.get("STATE_FILE", "state.json"))
+    state_path = Path(os.environ.get("STATE_FILE") or "state.json")
     dry_run = os.environ.get("DRY_RUN") == "1"
 
     state = load_state(state_path)
