@@ -34,6 +34,9 @@ jobs:
           ALERT_FROM: ${{ vars.ALERT_FROM }}
           X_HANDLE: ${{ vars.X_HANDLE }}
           X_QUERY: ${{ vars.X_QUERY }}
+          MIN_FOLLOWERS_BRAND: ${{ vars.MIN_FOLLOWERS_BRAND }}
+          MIN_FOLLOWERS_CRYO: ${{ vars.MIN_FOLLOWERS_CRYO }}
+          CRYO_REPLIES: ${{ vars.CRYO_REPLIES }}
         run: python monitor.py
 
       - name: Save state
