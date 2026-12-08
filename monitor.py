@@ -27,6 +27,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import smtplib
 import ssl
 import sys
@@ -73,6 +74,27 @@ def build_cryo_query(handle: str) -> str:
     )
 
 
+# X's search ignores punctuation, so "tomorrow, bio final" matches "tomorrow bio".
+# Double-check brand hits against the real text before alerting.
+BRAND_TEXT = re.compile(r"tomorrow(?:[ \t]+|-|\.|)bio(?:stasis)?\b", re.IGNORECASE)
+
+
+def is_real_brand_mention(post: dict, handle: str) -> bool:
+    if BRAND_TEXT.search(post.get("text", "")):
+        return True
+    ents = post.get("entities") or {}
+    for m in ents.get("mentions", []):
+        if m.get("username", "").lower() == handle.lower():
+            return True
+    for h in ents.get("hashtags", []):
+        if h.get("tag", "").lower() == handle.lower():
+            return True
+    for u in ents.get("urls", []):
+        if "tomorrow.bio" in (u.get("expanded_url") or u.get("unwound_url") or "").lower():
+            return True
+    return False
+
+
 def id_for_now() -> str:
     """A post id matching the current time (X ids embed a timestamp)."""
     import time
@@ -112,7 +134,7 @@ def fetch_new_posts(query: str, since_id: str | None, token: str):
     params = {
         "query": query,
         "max_results": "100",
-        "tweet.fields": "created_at,author_id,public_metrics,lang",
+        "tweet.fields": "created_at,author_id,public_metrics,lang,entities",
         "expansions": "author_id",
         "user.fields": "username,name,public_metrics,verified",
     }
@@ -194,7 +216,7 @@ def send_email(msg: EmailMessage) -> None:
             s.send_message(msg)
 
 
-def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run):
+def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run, keep=None):
     """Check one topic. Returns ids of posts alerted on."""
     since_id = state.get(state_key)
     if since_id == "0":  # older baseline format
@@ -207,6 +229,11 @@ def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run):
         return set()
 
     new = [p for p in posts if p["id"] not in skip_ids]
+    if keep:
+        dropped = [p for p in new if not keep(p)]
+        new = [p for p in new if keep(p)]
+        if dropped:
+            print(f"[{name}] Skipped {len(dropped)} false match(es).")
     if new:
         msg = format_email(new, users, topic)
         if dry_run:
@@ -220,7 +247,7 @@ def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run):
     # Only advance after the email went out, so failures are retried.
     if posts:
         state[state_key] = newest_id or posts[-1]["id"]
-    return {p["id"] for p in posts}
+    return {p["id"] for p in new}
 
 
 def main() -> None:
@@ -230,18 +257,19 @@ def main() -> None:
     dry_run = os.environ.get("DRY_RUN") == "1"
 
     watches = [
-        # (name, email topic, query, state key)
+        # (name, email topic, query, state key, extra check)
         ("brand", "Tomorrow Bio mention",
-         os.environ.get("X_QUERY") or build_query(handle), "since_id"),
+         os.environ.get("X_QUERY") or build_query(handle), "since_id",
+         lambda p: is_real_brand_mention(p, handle)),
         ("cryo", "Cryonics / cryopreservation",
-         os.environ.get("CRYO_QUERY") or build_cryo_query(handle), "cryo_since_id"),
+         os.environ.get("CRYO_QUERY") or build_cryo_query(handle), "cryo_since_id", None),
     ]
 
     state = load_state(state_path)
     seen: set = set()
-    for name, topic, query, key in watches:
+    for name, topic, query, key, keep in watches:
         # A post that mentions Tomorrow Bio AND cryonics is only emailed once.
-        seen |= run_watch(name, topic, query, key, state, token, seen, dry_run)
+        seen |= run_watch(name, topic, query, key, state, token, seen, dry_run, keep)
         save_state(state_path, state)
 
 
