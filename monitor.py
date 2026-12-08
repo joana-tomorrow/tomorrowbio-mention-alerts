@@ -18,6 +18,10 @@ variables (set them as GitHub Actions secrets/variables):
   X_HANDLE         company handle without @; default "tomorrowbio"
   X_QUERY          full custom search query for "brand" (overrides the default)
   CRYO_QUERY       full custom search query for "cryo" (overrides the default)
+  MIN_FOLLOWERS_BRAND  only alert on brand posts from accounts with at least
+                       this many followers; default 1000
+  MIN_FOLLOWERS_CRYO   same for cryo posts; default 10000
+  CRYO_REPLIES     "yes" = also include replies in cryo; default: replies skipped
   STATE_FILE       where the last-seen post id is kept; default state.json
   DRY_RUN          "1" = print alerts instead of emailing
 """
@@ -64,13 +68,13 @@ CRYO_BLOCKED_WORDS = [
 ]
 
 
-def build_cryo_query(handle: str) -> str:
+def build_cryo_query(handle: str, include_replies: bool = False) -> str:
     always = ["cryonics", "cryonicist", "cryonicists", "biostasis", "cryostasis"]
     filtered = ["cryopreservation", "cryopreserved", "cryopreserve", '"cryo preservation"']
     blocked = " ".join(f"-{w}" for w in CRYO_BLOCKED_WORDS)
     return (
         f"({' OR '.join(always)} OR (({' OR '.join(filtered)}) {blocked}))"
-        f" -from:{handle} -is:retweet"
+        f" -from:{handle} -is:retweet" + ("" if include_replies else " -is:reply")
     )
 
 
@@ -93,6 +97,16 @@ def is_real_brand_mention(post: dict, handle: str) -> bool:
         if "tomorrow.bio" in (u.get("expanded_url") or u.get("unwound_url") or "").lower():
             return True
     return False
+
+
+def followers_of(post: dict, users: dict) -> int:
+    u = users.get(post.get("author_id"), {})
+    return int(u.get("public_metrics", {}).get("followers_count") or 0)
+
+
+def env_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").replace(",", "").replace(".", "").strip()
+    return int(raw) if raw.isdigit() else default
 
 
 def id_for_now() -> str:
@@ -179,7 +193,7 @@ def format_email(posts: list, users: dict, topic: str) -> EmailMessage:
     text_parts, html_parts = [], []
     for p in posts:
         u = users.get(p.get("author_id"), {})
-        followers = u.get("public_metrics", {}).get("followers_count", "?")
+        followers = f"{followers_of(p, users):,}"
         who = f"{u.get('name', '?')} (@{u.get('username', '?')}, {followers} followers)"
         url = post_url(p, users)
         text_parts.append(f"{who}\n{p.get('created_at', '')}\n\n{p['text']}\n\n{url}\n")
@@ -230,10 +244,12 @@ def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run, ke
 
     new = [p for p in posts if p["id"] not in skip_ids]
     if keep:
-        dropped = [p for p in new if not keep(p)]
-        new = [p for p in new if keep(p)]
+        dropped = [p for p in new if not keep(p, users)]
+        new = [p for p in new if keep(p, users)]
         if dropped:
-            print(f"[{name}] Skipped {len(dropped)} false match(es).")
+            print(f"[{name}] Skipped {len(dropped)} post(s) (small account or false match).")
+    # Biggest accounts first.
+    new.sort(key=lambda p: followers_of(p, users), reverse=True)
     if new:
         msg = format_email(new, users, topic)
         if dry_run:
@@ -256,13 +272,21 @@ def main() -> None:
     state_path = Path(os.environ.get("STATE_FILE") or "state.json")
     dry_run = os.environ.get("DRY_RUN") == "1"
 
+    min_brand = env_int("MIN_FOLLOWERS_BRAND", 1000)
+    min_cryo = env_int("MIN_FOLLOWERS_CRYO", 10000)
+    cryo_replies = (os.environ.get("CRYO_REPLIES") or "").strip().lower() in ("yes", "true", "1")
+    print(f"Minimum followers: brand {min_brand:,}, cryo {min_cryo:,}. "
+          f"Cryo replies: {'included' if cryo_replies else 'skipped'}.")
+
     watches = [
         # (name, email topic, query, state key, extra check)
         ("brand", "Tomorrow Bio mention",
          os.environ.get("X_QUERY") or build_query(handle), "since_id",
-         lambda p: is_real_brand_mention(p, handle)),
+         lambda p, users: is_real_brand_mention(p, handle)
+         and followers_of(p, users) >= min_brand),
         ("cryo", "Cryonics / cryopreservation",
-         os.environ.get("CRYO_QUERY") or build_cryo_query(handle), "cryo_since_id", None),
+         os.environ.get("CRYO_QUERY") or build_cryo_query(handle, cryo_replies), "cryo_since_id",
+         lambda p, users: followers_of(p, users) >= min_cryo),
     ]
 
     state = load_state(state_path)
