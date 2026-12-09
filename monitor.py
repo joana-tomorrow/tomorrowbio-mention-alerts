@@ -20,7 +20,7 @@ variables (set them as GitHub Actions secrets/variables):
   CRYO_QUERY       full custom search query for "cryo" (overrides the default)
   MIN_FOLLOWERS_BRAND  only alert on brand posts from accounts with at least
                        this many followers; default 1000
-  MIN_FOLLOWERS_CRYO   same for cryo posts; default 10000
+  MIN_FOLLOWERS_CRYO   same for cryo posts; default 2000
   CRYO_REPLIES     "yes" = also include replies in cryo; default: replies skipped
   STATE_FILE       where the last-seen post id is kept; default state.json
   DRY_RUN          "1" = print alerts instead of emailing
@@ -83,20 +83,47 @@ def build_cryo_query(handle: str, include_replies: bool = False) -> str:
 BRAND_TEXT = re.compile(r"tomorrow(?:[ \t]+|-|\.|)bio(?:stasis)?\b", re.IGNORECASE)
 
 
-def is_real_brand_mention(post: dict, handle: str) -> bool:
-    if BRAND_TEXT.search(post.get("text", "")):
-        return True
+def full_text(post: dict) -> str:
+    """The post's whole visible text (long posts keep it in note_tweet)."""
+    return (post.get("note_tweet") or {}).get("text") or post.get("text", "")
+
+
+def brand_match(post: dict, handle: str):
+    """Why this post is a real Tomorrow Bio mention, or None if it isn't."""
+    m = BRAND_TEXT.search(full_text(post))
+    if m:
+        return f'"{m.group(0)}"'
     ents = post.get("entities") or {}
-    for m in ents.get("mentions", []):
-        if m.get("username", "").lower() == handle.lower():
-            return True
-    for h in ents.get("hashtags", []):
-        if h.get("tag", "").lower() == handle.lower():
-            return True
+    for mm in ents.get("mentions", []):
+        if mm.get("username", "").lower() == handle.lower():
+            return f"@{handle}"
     for u in ents.get("urls", []):
         if "tomorrow.bio" in (u.get("expanded_url") or u.get("unwound_url") or "").lower():
-            return True
-    return False
+            return "link to tomorrow.bio"
+    return None
+
+
+# X's search also matches words hidden in links, link previews and image
+# descriptions. We only alert when a keyword is in the post's own text.
+CRYO_ALWAYS = re.compile(r"\b(cryonics|cryonicists?|biostasis|cryostasis)\b", re.IGNORECASE)
+CRYO_FILTERED = re.compile(r"\b(cryopreserv\w*|cryo[ -]preservation)\b", re.IGNORECASE)
+
+
+def cryo_match(post: dict):
+    """Which cryo keyword is in the post's own text, or None."""
+    text = full_text(post)
+    m = CRYO_ALWAYS.search(text)
+    if m:
+        return f'"{m.group(0)}"'
+    m = CRYO_FILTERED.search(text)
+    if m:
+        lowered = text.lower()
+        for w in CRYO_BLOCKED_WORDS:
+            w = w.strip('"')
+            if re.search(rf"\b{re.escape(w)}\b", lowered):
+                return None
+        return f'"{m.group(0)}"'
+    return None
 
 
 def followers_of(post: dict, users: dict) -> int:
@@ -148,7 +175,7 @@ def fetch_new_posts(query: str, since_id: str | None, token: str):
     params = {
         "query": query,
         "max_results": "100",
-        "tweet.fields": "created_at,author_id,public_metrics,lang,entities",
+        "tweet.fields": "created_at,author_id,public_metrics,lang,entities,note_tweet",
         "expansions": "author_id",
         "user.fields": "username,name,public_metrics,verified",
     }
@@ -196,11 +223,13 @@ def format_email(posts: list, users: dict, topic: str) -> EmailMessage:
         followers = f"{followers_of(p, users):,}"
         who = f"{u.get('name', '?')} (@{u.get('username', '?')}, {followers} followers)"
         url = post_url(p, users)
-        text_parts.append(f"{who}\n{p.get('created_at', '')}\n\n{p['text']}\n\n{url}\n")
+        matched = f"Matched: {p['_matched']}" if p.get("_matched") else ""
+        text_parts.append(f"{who}\n{p.get('created_at', '')}  {matched}\n\n{full_text(p)}\n\n{url}\n")
         html_parts.append(
             "<div style='border-left:3px solid #888;padding:6px 12px;margin:12px 0'>"
             f"<b>{html.escape(who)}</b><br><small>{html.escape(p.get('created_at', ''))}</small>"
-            f"<p style='white-space:pre-wrap'>{html.escape(p['text'])}</p>"
+            f" &middot; <small>{html.escape(matched)}</small>"
+            f"<p style='white-space:pre-wrap'>{html.escape(full_text(p))}</p>"
             f"<a href='{html.escape(url)}'>Open on X</a></div>"
         )
 
@@ -244,8 +273,10 @@ def run_watch(name, topic, query, state_key, state, token, skip_ids, dry_run, ke
 
     new = [p for p in posts if p["id"] not in skip_ids]
     if keep:
-        dropped = [p for p in new if not keep(p, users)]
-        new = [p for p in new if keep(p, users)]
+        for p in new:
+            p["_matched"] = keep(p, users)
+        dropped = [p for p in new if not p["_matched"]]
+        new = [p for p in new if p["_matched"]]
         if dropped:
             print(f"[{name}] Skipped {len(dropped)} post(s) (small account or false match).")
     # Biggest accounts first.
@@ -273,7 +304,7 @@ def main() -> None:
     dry_run = os.environ.get("DRY_RUN") == "1"
 
     min_brand = env_int("MIN_FOLLOWERS_BRAND", 1000)
-    min_cryo = env_int("MIN_FOLLOWERS_CRYO", 10000)
+    min_cryo = env_int("MIN_FOLLOWERS_CRYO", 2000)
     cryo_replies = (os.environ.get("CRYO_REPLIES") or "").strip().lower() in ("yes", "true", "1")
     print(f"Minimum followers: brand {min_brand:,}, cryo {min_cryo:,}. "
           f"Cryo replies: {'included' if cryo_replies else 'skipped'}.")
@@ -282,11 +313,10 @@ def main() -> None:
         # (name, email topic, query, state key, extra check)
         ("brand", "Tomorrow Bio mention",
          os.environ.get("X_QUERY") or build_query(handle), "since_id",
-         lambda p, users: is_real_brand_mention(p, handle)
-         and followers_of(p, users) >= min_brand),
+         lambda p, users: followers_of(p, users) >= min_brand and brand_match(p, handle)),
         ("cryo", "Cryonics / cryopreservation",
          os.environ.get("CRYO_QUERY") or build_cryo_query(handle, cryo_replies), "cryo_since_id",
-         lambda p, users: followers_of(p, users) >= min_cryo),
+         lambda p, users: followers_of(p, users) >= min_cryo and cryo_match(p)),
     ]
 
     state = load_state(state_path)
