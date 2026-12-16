@@ -154,20 +154,34 @@ def save_state(path: Path, state: dict) -> None:
 
 
 def x_get(params: dict, token: str) -> dict:
+    import time
     url = f"{SEARCH_URL}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(
         url,
         headers={"Authorization": f"Bearer {token}", "User-Agent": "mention-monitor/1.0"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")
-        if e.code == 429:
-            print(f"Rate limited by X API; will retry next run. {body}", file=sys.stderr)
-            sys.exit(0)
-        sys.exit(f"X API error {e.code}: {body}")
+    waits = [15, 45]  # X is sometimes briefly down (503): retry before giving up
+    for attempt in range(len(waits) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")
+            if e.code == 429:
+                print(f"Rate limited by X API; will retry next run. {body}", file=sys.stderr)
+                sys.exit(0)
+            if e.code < 500:
+                # 401/402/403...: a real problem (token, credit) -> fail loudly.
+                sys.exit(f"X API error {e.code}: {body}")
+            problem = f"X API error {e.code}: {body}"
+        except (urllib.error.URLError, TimeoutError) as e:
+            problem = f"Could not reach X: {e}"
+        if attempt < len(waits):
+            print(f"{problem} - retrying in {waits[attempt]}s", file=sys.stderr)
+            time.sleep(waits[attempt])
+    # Still down: not our fault. Nothing is lost; the next run catches up.
+    print(f"X is temporarily unavailable ({problem}). The next run will catch up.")
+    sys.exit(0)
 
 
 def fetch_new_posts(query: str, since_id: str | None, token: str):
